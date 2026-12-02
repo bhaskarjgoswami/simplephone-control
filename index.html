@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -198,6 +199,8 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
 <nav class="tabs" id="tabs" hidden></nav>
 <div class="toast" id="toast" hidden></div>
 
+<link rel="stylesheet" href="child-features.css">
+<script src="child-features.js"></script>
 <script>
 (function () {
   const NTFY = 'https://ntfy.sh/';
@@ -209,14 +212,15 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
     whatsapp: ['WhatsApp', '#2E7D32'], camera: ['Camera', '#6A1B9A'], photos: ['Photos', '#AD4E00'],
     youtube: ['YouTube', '#B71C1C'], chrome: ['Internet', '#37474F']
   };
+  for(const [id,[name,color]] of Object.entries(KinChild.CATALOG))APPS[id]=[name,color];
   const ORDER = Object.keys(APPS);
   const MODE_INFO = {
-    basic: 'Photo Dial, Contacts, Messages and Dial, plus Camera and Photos if you switch them on. Everything else is locked away.',
-    full: 'Calls and messages, plus only the apps you choose below.'
+    basic: 'Calls, messages and optional Camera and Photos.',
+    full: 'Calls, messages and your approved apps.'
   };
   const MODE_INFO_KID = {
-    basic: 'Photo Dial, calls and messages, plus Camera and Photos if you switch them on. A good first phone.',
-    full: 'Calls and messages, plus only the apps you choose. Time limits and bedtime still apply.'
+    basic: 'Calls, messages and optional Camera and Photos.',
+    full: 'Approved apps, with daily limits and bedtime.'
   };
   const isKid = (c = store.cfg) => c && c.profile === 'child';
   const modeInfo = m => (isKid() ? MODE_INFO_KID : MODE_INFO)[m];
@@ -252,19 +256,40 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
   /** Fill in fields added after a config was first made. */
   function ensure(c) {
     if (!c) return c;
+    c.set = c.set || {}; c.set.lock = true; // Protection follows KinPhone on/off, not a separate switch.
+    c.acks = Array.isArray(c.acks)?c.acks.filter(id=>/^ck[a-z0-9]{1,30}$/.test(id)).slice(-50):[];
+    c.routines = KinChild.normalise(c.routines);
     c.rem = c.rem || []; c.profile = c.profile || 'senior'; c.limits = c.limits || {};
     // Two modes now: an old "Normal" phone becomes Full with the same apps.
     if (c.modes && c.modes.normal) { if (c.mode === 'normal') { c.mode = 'full'; c.modes.full = c.modes.normal; } delete c.modes.normal; }
     if (c.mode === 'normal') c.mode = 'full';
     c.loc = c.loc || { times: [] }; c.loc.times = c.loc.times || [];
     c.checkin = Array.isArray(c.checkin) && c.checkin.length ? c.checkin : ['Reached school', "I'm home"];
+    // Settings can come from the phone or another family member: keep only known values, so nothing
+    // odd ends up inside the page (an id like "><img onerror=...> would otherwise run as code).
+    const id = x => String(x == null ? '' : x).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+    c.rem = (Array.isArray(c.rem) ? c.rem : []).filter(r => r && typeof r === 'object').map(r => ({ ...r, i: id(r.i) || ('r' + Math.random().toString(36).slice(2, 10)), at: /^\d{1,2}:\d{2}$/.test(r.at) ? r.at : '09:00', d: (Array.isArray(r.d) ? r.d : []).map(Number).filter(n => n >= 1 && n <= 7) }));
+    if (c.modes && typeof c.modes === 'object') for (const k of Object.keys(c.modes)) {
+      if (k !== 'basic' && k !== 'full') { delete c.modes[k]; continue; }
+      c.modes[k] = (Array.isArray(c.modes[k]) ? c.modes[k] : []).filter(a => Object.prototype.hasOwnProperty.call(APPS, a));
+    }
+    if (c.mode !== 'basic' && c.mode !== 'full') c.mode = 'full';
+    if (Array.isArray(c.contacts)) c.contacts.forEach(p => { p.s = Math.max(0, Math.min(3, parseInt(p.s, 10) || 0)); p.f = p.f ? 1 : 0; });
+    const lim = {}; for (const [k, v] of Object.entries(c.limits || {})) if (Object.prototype.hasOwnProperty.call(APPS, k) && Number(v) > 0) lim[k] = Math.round(Number(v)); c.limits = lim;
+    c.loc.times = c.loc.times.filter(t => /^\d{1,2}:\d{2}$/.test(t));
     return c;
   }
+  /** A settings copy whose time is more than 10 minutes ahead of the server's clock is fake: it would block all later changes. */
+  const SKEW = 10 * 60 * 1000;
+  const plausible = (c, o) => c && c.ts && c.ts <= (o && o.time ? o.time * 1000 : Date.now()) + SKEW;
+  /** Only download attachments ntfy.sh itself stores (a message could point anywhere and track who opens the page). */
+  const okAttach = u => typeof u === 'string' && u.startsWith('https://ntfy.sh/file/');
 
   /* Several phones: book = { devices: [{ id, pair, cfg, seenAdd, seenCk }], cur } */
   let book = loadBook();
   let store = book.devices.find(d => d.id === book.cur) || book.devices[0] || { id: null, pair: null, cfg: null };
   const statuses = {};
+  const mapDevices = new Set();
   let tab = 'home', appsMode = null, editing = null, sendState = 'idle', status = null, adding = false, setupPick = 'senior', setupTouched = false;
 
   function loadBook() {
@@ -275,23 +300,25 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
     } catch (e) {}
     return { devices: [], cur: null };
   }
-  function save() { try { localStorage.setItem(LS2, JSON.stringify(book)); } catch (e) {} }
+  function save() { try { localStorage.setItem(LS2, JSON.stringify(book,(k,v)=>['publishing','polling','pulling','pulledAt','statusCursor'].includes(k)?undefined:v)); } catch (e) {} }
   function use(d) { store = d; book.cur = d.id; status = statuses[d.id] || null; sendState = 'idle'; save(); }
 
   // Pairing link from the QR code on the Android phone: #p=<topic>.<key>. A new topic adds a phone.
-  const m = location.hash.match(/^#p=([a-z0-9]+)\.([A-Za-z0-9_-]+)$/);
+  const m = location.hash.match(/^#p=([a-z0-9]{24})\.([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/);
+  if (location.hash.startsWith('#p=') && !m) { history.replaceState(null, '', location.pathname); setTimeout(()=>toast('Invalid pairing code. Scan the QR code on the phone again.'),300); }
   if (m) {
+    // The phone makes a new topic every time it makes a new pairing code, so a known topic with a
+    // different key is never a real pairing link. Refuse it: it would hand the settings to whoever made it.
     let d = book.devices.find(x => x.pair && x.pair.topic === m[1]);
-    if (!d) { d = { id: 'd' + Date.now().toString(36), pair: { topic: m[1], key: m[2] }, cfg: null, seenAdd: 0 }; book.devices.push(d); }
-    else { d.pair.key = m[2]; keys.delete(d.id); }
-    use(d);
     history.replaceState(null, '', location.pathname);
-    if (d.cfg) setTimeout(() => { publish(); toast('Paired with ' + d.cfg.name + "'s phone"); }, 300);
+    if (!d) { d = { id: 'd' + Date.now().toString(36), pair: { topic: m[1], key: m[2] }, cfg: null, seenAdd: 0 }; book.devices.push(d); use(d); }
+    else if (d.pair.key === m[2]) { use(d); if (d.cfg) setTimeout(() => toast('Already paired with ' + d.cfg.name + "'s phone"), 300); }
+    else { use(d); setTimeout(() => toast("This pairing link doesn't match " + ((d.cfg && d.cfg.name) || 'this') + "'s phone, so nothing changed. Only scan the QR code on the phone itself."), 300); }
   }
 
   /* ----- crypto: AES-256-GCM, same format as the Android app ----- */
   const b64u = {
-    enc: b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+    enc: b => {const bytes=new Uint8Array(b);let text='';for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(text).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');},
     dec: s => { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return Uint8Array.from(atob(s), c => c.charCodeAt(0)); }
   };
   function key(d = store) {
@@ -312,18 +339,40 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
     } catch (e) { return null; }
   }
 
+  let relayUntil = 0, relayFailures = 0;
+  async function relayFetch(url, options = {}) {
+    if (!String(url).startsWith(NTFY)) throw Error('Untrusted relay URL');
+    if (Date.now() < relayUntil) throw Error('Relay retry is waiting');
+    const controller = new AbortController(), timer = setTimeout(()=>controller.abort(),15000);
+    try {
+      const response = await fetch(url,{...options,redirect:'error',cache:'no-store',signal:controller.signal});
+      if (response.status === 429 || response.status >= 500) {
+        const retry = Number(response.headers.get('Retry-After'));
+        relayUntil = Date.now() + (retry > 0 ? Math.min(retry,86400)*1000 : Math.min(900000,30000*2**Math.min(relayFailures++,5)));
+      }
+      if (!response.ok) throw Error('Relay rejected request: '+response.status);
+      const reader=response.body?.getReader();let size=0;const chunks=[];
+      if(reader)try { while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>524288)throw Error('Relay payload too large');chunks.push(value);} } finally {await reader.cancel();}
+      relayFailures=0;
+      return new Response(new Blob(chunks),{status:response.status,headers:response.headers});
+    } catch(error) {
+      if(Date.now()>=relayUntil)relayUntil=Date.now()+Math.min(900000,30000*2**Math.min(relayFailures++,5));
+      throw error;
+    } finally {clearTimeout(timer);}
+  }
+
   /* ----- pairing again: take the phone's own copy of its settings (never start blank over them) ----- */
   const restore = new Map(); // device id -> 'busy' | 'none'
   async function fetchBackup(d) {
     try {
-      const r = await fetch(NTFY + d.pair.topic + 'k/json?poll=1&since=all');
+      const r = await relayFetch(NTFY + d.pair.topic + 'k/json?poll=1&since=latest');
       const lines = (await r.text()).split('\n').filter(Boolean).reverse();
       for (const line of lines) {
         const o = JSON.parse(line); if (o.event !== 'message') continue;
         let body = o.message;
-        if (o.attachment && o.attachment.url) { try { body = await (await fetch(o.attachment.url)).text(); } catch (e) { continue; } }
+        if (o.attachment && o.attachment.url) { if (!okAttach(o.attachment.url)) continue; try { body = await (await relayFetch(o.attachment.url)).text(); } catch (e) { continue; } }
         const p = await decrypt(body, d);
-        if (p) { const c = JSON.parse(p); if (c && c.ts) return c; }
+        if (p) { const c = JSON.parse(p); if (plausible(c, o)) return c; }
       }
     } catch (e) {}
     return null;
@@ -337,12 +386,13 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
   }
 
   /* ----- sync ----- */
-  let pubTimer = null;
+  const pubTimers = new Map();
   function change(fn) {
-    fn(store.cfg);
-    store.cfg.ts = Date.now();
+    const device=store;
+    fn(device.cfg);
+    device.cfg.ts = Math.max(Date.now(), Number(device.cfg.ts || 0) + 1);
     save(); sendState = 'sending'; render();
-    clearTimeout(pubTimer); pubTimer = setTimeout(publish, 500);
+    clearTimeout(pubTimers.get(device.id)); pubTimers.set(device.id,setTimeout(()=>publish(device),500));
   }
   /** Who I am on this page (shown to other family members as "changed by"). */
   const me = () => book.me || (store.cfg && store.cfg.guardian) || 'Someone in your family';
@@ -352,18 +402,20 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
    * (another family member on <topic>c, or the phone's own copy on <topic>k), so one never wipes the other's changes.
    */
   async function pullNewest(d) {
+    if (d.pulling || Date.now() - (d.pulledAt || 0) < 300000) return false;
+    d.pulledAt = Date.now();
     if (!d.pair || !d.cfg) return false;
     if (d === store && editing) return false; // never swap settings under an open form
     let best = null;
     for (const t of ['c', 'k']) {
       try {
-        const r = await fetch(NTFY + d.pair.topic + t + '/json?poll=1&since=12h');
+        const r = await relayFetch(NTFY + d.pair.topic + t + '/json?poll=1&since=latest');
         for (const line of (await r.text()).split('\n').filter(Boolean)) {
           const o = JSON.parse(line); if (o.event !== 'message') continue;
           let body = o.message;
-          if (o.attachment && o.attachment.url) { try { body = await (await fetch(o.attachment.url)).text(); } catch (e) { continue; } }
+          if (o.attachment && o.attachment.url) { if (!okAttach(o.attachment.url)) continue; try { body = await (await relayFetch(o.attachment.url)).text(); } catch (e) { continue; } }
           const p = await decrypt(body, d); if (!p) continue;
-          const c = JSON.parse(p); if (c && c.ts && (!best || c.ts > best.ts)) best = c;
+          const c = JSON.parse(p); if (plausible(c, o) && (!best || c.ts > best.ts)) best = c;
         }
       } catch (e) {}
     }
@@ -378,32 +430,43 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
 
   async function publish(d = store) {
     if (!d.pair || !d.cfg) return;
+    if (d.publishing) return;
+    d.publishing = true; d.lastPublishAttempt = Date.now();
     const cur = d === store;
     if (cur) { sendState = 'sending'; render(); }
     try {
       if (!d.cfg.ts) d.cfg.ts = Date.now();
       d.cfg.by = me();
       const body = await encrypt(JSON.stringify(d.cfg), d);
-      const r = await fetch(NTFY + d.pair.topic + 'c', { method: 'POST', body });
+      const r = await relayFetch(NTFY + d.pair.topic + 'c', { method: 'POST', body });
       if (cur) sendState = r.ok ? 'sent' : 'error';
     } catch (e) { if (cur) sendState = 'error'; }
+    d.publishing = false;
     if (cur) render();
   }
   async function pollStatus(d = store) {
-    if (!d.pair) return;
+    if (!d.pair || d.polling) return;
+    d.polling=true;
     try {
-      const r = await fetch(NTFY + d.pair.topic + 's/json?poll=1&since=24h');
+      const r = await relayFetch(NTFY + d.pair.topic + 's/json?poll=1&since=' + (d.statusCursor || 'latest'));
       const text = await r.text();
       const lines = text.split('\n').filter(Boolean).reverse();
       let st = null;
       for (const line of lines) {
         const o = JSON.parse(line);
         if (o.event !== 'message') continue;
-        const p = await decrypt(o.message, d);
-        if (p) { st = JSON.parse(p); break; }
+        let body=o.message;
+        if(o.attachment?.url){if(!okAttach(o.attachment.url))continue;const attached=await relayFetch(o.attachment.url);if(!attached.ok)continue;body=await attached.text();}
+        const p = await decrypt(body, d);
+        if (p) { const candidate=JSON.parse(p);
+          if (!Number.isFinite(candidate.t) || candidate.t > Date.now()+SKEW || candidate.t > Number(o.time||Date.now()/1000)*1000+SKEW || candidate.t < Number(d.lastStatusAt||0)) continue;
+          st=candidate;d.statusCursor=o.id;d.lastStatusAt=st.t;break; }
       }
-      if (!st) return;
-      statuses[d.id] = st;
+      if (!st || typeof st !== 'object') return;
+      // An older status posted again (someone replaying old messages) must not show stale battery or location.
+      const prev = statuses[d.id];
+      if (prev && Number(st.t || 0) < Number(prev.t || 0)) return;
+      statuses[d.id] = st; save();
       if (d === store) status = st;
       if (!d.cfg) { if (st.pf && d === store && !setupTouched) { setupPick = st.pf === 'child' ? 'child' : 'senior'; render(); } return; }
       if (Array.isArray(st.add) && st.t > (d.seenAdd || 0)) {
@@ -422,19 +485,29 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
         d.seenCk = lastCk.t; save();
       }
       if (d === store && st.a >= d.cfg.ts && sendState === 'sent') sendState = 'applied';
+      // Refresh unacknowledged settings every 15 minutes while the parent page is open.
+      // This also renews attachment payloads, which expire sooner than plain messages.
+      if (st.a < d.cfg.ts && Date.now() - (d.lastPublishAttempt || d.cfg.ts) > 15 * 60000) { d.resentAt = Date.now(); save(); publish(d); }
       if (st.mt && st.mt.id !== d.seenAsk && openAsk(d)) { d.seenAsk = st.mt.id; save(); if (d !== store) toast(d.cfg.name + ' asks for more time. Tap their phone above.'); }
       if (d === store || tab === 'home') render();
-    } catch (e) {}
+    } catch (e) {} finally { d.polling=false; }
   }
-  const pollAll = () => book.devices.forEach(d => { pollStatus(d); pullNewest(d); });
+  const pollAll = () => { if(document.hidden || !navigator.onLine)return; book.devices.forEach(d => { pollStatus(d); pullNewest(d);
+    if(d.cfg && Number(statuses[d.id]?.a||0)<Number(d.cfg.ts||0) && Date.now()-(d.lastPublishAttempt||d.cfg.ts)>15*60000)publish(d);
+  }); };
   setInterval(pollAll, 20000);
-  setInterval(() => { if (store.cfg && store.cfg.req && Date.now() - store.cfg.req.ts < 180000) pollStatus(store); }, 6000);
+  setInterval(() => { if (!document.hidden && navigator.onLine && store.cfg && store.cfg.req && Date.now() - store.cfg.req.ts < 180000) pollStatus(store); }, 6000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) pollAll(); });
+  window.addEventListener('offline',()=>{if(store.cfg){sendState='error';render();}});
+  window.addEventListener('online',()=>{if(store.cfg&&Number(status?.a||0)<Number(store.cfg.ts||0))publish(store);pollAll();});
+
+  /** The ntfy topic for alerts. New pairings use a separate random one the phone reports; older ones are the topic + "a". */
+  const alertTopic = (d = store) => { const st = statuses[d.id]; return (st && typeof st.at === 'string' && /^[a-z0-9]{12,64}$/.test(st.at)) ? st.at : d.pair.topic + 'a'; };
 
   /* ----- UI helpers ----- */
   let toastT;
   function toast(s) { const t = document.getElementById('toast'); t.textContent = s; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 2600); }
-  const sw = (on, act, val) => `<button class="sw${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-a="${act}" data-v="${val || ''}"></button>`;
+  const sw = (on, act, val) => `<button class="sw${on ? ' on' : ''}" role="switch" aria-checked="${on}" data-a="${act}" data-v="${val ?? ''}"></button>`;
   function ago(t) {
     const s = Math.round((Date.now() - t) / 1000);
     if (s < 90) return 'just now';
@@ -457,26 +530,28 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
       const st = statuses[d.id], on = st && Date.now() - st.t < 15 * 60000;
       const nm = d.cfg ? d.cfg.name : 'New phone';
       const who = d.cfg ? (openAsk(d) ? '⏳ Asking for more time' : st && st.np ? 'Normal phone, KinPhone off' : d.cfg.profile === 'child' ? 'Child' : 'Senior') : 'Setup not finished';
-      const bits = [who, st ? (on ? 'Online' : 'Seen ' + ago(st.t)) : 'Not seen yet', st && st.b >= 0 ? st.b + '%' : ''].filter(Boolean).join(' · ');
+      const bits = [who, st ? (on ? 'Recent check-in' : 'Seen ' + ago(st.t)) : 'Not seen yet', st && st.b >= 0 ? st.b + '%' : ''].filter(Boolean).join(' · ');
       return `${i ? '<div class="sep"></div>' : ''}<button role="menuitem" class="prow${d === store ? ' on' : ''}" data-a="switch" data-v="${d.id}" aria-current="${d === store}"><span class="pav" style="background:${avColor(d)}">${esc(nm[0])}<i class="${on ? 'on' : ''}"></i></span><span class="t"><b>${esc(nm)}'s phone</b><span>${bits}</span></span>${d === store ? '<span class="tick" aria-label="Selected">✓</span>' : '<span class="chev" aria-hidden="true">›</span>'}</button>`;
     }).join('')}<div class="sep"></div><button role="menuitem" class="prow add" data-a="addphone"><span class="pav plus" aria-hidden="true">+</span><span class="t"><b>Add another phone</b><span>A parent's or a child's phone</span></span></button></div>`;
   }
   function header(bar = true) {
     const c = store.cfg;
-    const online = status && Date.now() - status.t < 15 * 60000;
-    const seen = status ? (online ? 'Online, seen ' + ago(status.t) : 'Last seen ' + ago(status.t)) : 'Waiting for the phone to check in';
+    const online = status && Date.now() - status.t < 3 * 60000;
+    const seen = status ? (online ? 'Last contact ' + ago(status.t) : 'Last seen ' + ago(status.t)) : 'Waiting for the phone to check in';
     const others = book.devices.some(d => d !== store && openAsk(d));
     return `<div class="headwrap"><div class="head"><div class="av" style="background:${avColor(store)}">${esc((c.name || 'M')[0])}</div>
       <div class="t"><b>${esc(c.name)}'s phone</b><small><span class="dot${online ? ' on' : ''}"></span>${seen} · ${status && status.np ? 'Normal phone' : isKid() ? 'Child' : 'Senior'}</small></div>
       <div class="batt">${status && status.b >= 0 ? status.b + '%' + (status.ch ? ' ⚡' : '') : ''}</div>
       <button class="more" data-a="phmenu" aria-haspopup="menu" aria-expanded="${phMenu}" aria-label="My phones: switch or add a phone">${'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>'}${others ? '<i class="pip"></i>' : ''}</button></div>
+      <div class="cf-phones"><button type="button" data-a="phmenu" aria-haspopup="menu" aria-expanded="${phMenu}">Phones · ${book.devices.length} <span aria-hidden="true">⌄</span></button><button type="button" data-a="addphone">+ Add phone</button></div>
       ${phMenu ? phonesMenu() : ''}</div>`;
   }
   function sendLine() {
     if (sendState === 'sending') return `<div class="status sending">Sending...</div>`;
-    if (sendState === 'sent') return `<div class="status sending">Sent. ${esc(store.cfg.name)}'s phone picks it up within 30 seconds.</div>`;
-    if (sendState === 'applied') return `<div class="status done">✓ Active on ${esc(store.cfg.name)}'s phone</div>`;
-    if (sendState === 'error') return `<div class="status err">Could not send. Check your internet and try again.</div>`;
+    if (sendState === 'sent') return `<div class="status sending">Saved to the relay. Waiting for ${esc(store.cfg.name)}'s phone to confirm; it needs internet.</div>`;
+    if (sendState === 'applied' && KinChild.health(status,store.cfg).fresh && !KinChild.health(status,store.cfg).pending) return `<div class="status done">✓ Active on ${esc(store.cfg.name)}'s phone</div>`;
+    if (sendState === 'error') return `<div class="status err">Not sent yet. Changes are saved on this browser and will retry while this page is open. Check your connection or relay limits.</div>`;
+    if (!KinChild.health(status,store.cfg).fresh || KinChild.health(status,store.cfg).pending) return `<div class="status sending">Current phone settings are not confirmed yet.</div>`;
     return status ? `<div class="status done">✓ Phone is in ${cap(status.m || store.cfg.mode)} mode${status.lk ? ', locked' : ''}</div>` : '';
   }
 
@@ -544,19 +619,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
       <div class="two"><button class="btn" data-a="grant" data-v="no">Not now</button><button class="btn primary" data-a="grant" data-v="yes">Give ${q.m} min</button></div>
     </div>`;
   }
-  function home() {
-    const c = store.cfg, m = c.mode;
-    const wa = c.modes[m].includes('whatsapp');
-    return `${header()}${askCard()}
-      <div class="card"><h3>Mode</h3>
-        ${['basic', 'full'].map((x, i) => `${i ? '<div class="sep"></div>' : ''}<button class="opt${x === m ? ' on' : ''}" data-a="mode" data-v="${x}" role="radio" aria-checked="${x === m}"><span class="rad"></span><span class="t"><b>${cap(x)}</b><span>${modeInfo(x)}</span></span></button>`).join('')}
-        <div class="sep"></div>
-        <div class="info">${m === 'basic' ? 'On the phone now:' : 'Apps on the phone now:'}</div>
-        <div class="chips">${c.modes[m].map(a => `<span class="chip">${APPS[a][0]}</span>`).join('')}</div>
-        <button class="btn" data-a="tab" data-v="apps">Choose apps</button>
-        ${sendLine()}
-      </div>
-      <div class="card"><h3>Safety</h3>
+  function safetyControls() { const c=store.cfg;return `      <div class="card"><h3>Safety</h3>
         ${c.mode === 'basic' ? `<div class="row"><div class="t"><b>Show Dial button</b><span>Basic mode only. Off hides the Dial button on ${esc(c.name)}'s phone</span></div>${sw(c.set.unknownDial, 'set', 'unknownDial')}</div>
         <div class="sep"></div>` : ''}
         <div class="row"><div class="t"><b>Block unknown callers</b><span>Numbers not in Contacts never ring</span></div>${sw(c.set.blockUnknown, 'set', 'blockUnknown')}</div>
@@ -565,23 +628,39 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
         <div class="sep"></div>
         <div class="row"><div class="t"><b>Show SOS button</b><span>${sosLine()}</span></div>${sw(c.set.sos, 'set', 'sos')}</div>
       </div>
-      <div class="card"><h3>Lock</h3>
-        <div class="row"><div class="t"><b>Lock phone</b><span>${c.set.lock !== false ? 'On: top settings panel and back/home bar are hidden' : 'Off: ' + esc(c.name) + ' can open settings and use the back/home bar'}</span></div>${sw(c.set.lock !== false, 'set', 'lock')}</div>
-      </div>
-      <div class="card"><h3>Notifications</h3>
+`; }
+  function appearanceControls() { const c=store.cfg;return `      <div class="card"><h3>Phone preferences</h3>
         <div class="row"><div class="t"><b>App pop-ups</b><span>${c.set.popups !== false ? 'On: banners from WhatsApp and other apps show' : 'Off: hidden. Calls, SMS, SOS and reminders still come through'}${c.set.popups === false && status && status.nl === false ? '. Needs one-time setup on ' + esc(c.name) + '\'s phone (family settings, Set up pop-up blocker)' : ''}</span></div>${sw(c.set.popups !== false, 'set', 'popups')}</div>
+        <div class="sep"></div>
+        <div class="row"><div class="t"><b>Text size</b><span>Choose a comfortable size</span></div></div>${KinChild.textSizePicker(c.set)}
       </div>
-      <div class="card"><h3>Display</h3>
-        <div class="row"><div class="t"><b>Extra large text</b><span>Makes every word bigger</span></div>${sw(c.set.xl, 'set', 'xl')}</div>
-      </div>
-      <div class="card"><h3>${isKid() ? 'Bedtime' : 'Night lock'}</h3>
-        <div class="row"><div class="t"><b>${isKid() ? 'Calls only at bedtime' : 'Basic mode at night'}</b><span>Every day, ${esc(c.night.from)} to ${esc(c.night.to)}</span></div>${sw(c.night.on, 'night')}</div>
+`; }
+  function scheduleControls() { const c=store.cfg;return `${isKid() ? (status && status.fv>=2 ? KinChild.routineEditor(c,Object.fromEntries(Object.entries(APPS).map(([id,a])=>[id,a[0]]))) : `<div class="cf-banner"><b>Update KinPhone for daily routines</b><span>Install the latest preview on the child’s phone. Existing bedtime and app limits still work.</span></div>`) : ''}      <div class="card"><h3>${isKid() ? 'Bedtime' : 'Night lock'}</h3>
+        <div class="row"><div class="t"><b>${isKid() ? 'Basic mode at bedtime' : 'Basic mode at night'}</b><span>Every day, ${esc(c.night.from)} to ${esc(c.night.to)}</span></div>${sw(c.night.on, 'night')}</div>
         <div class="grid2">
           <label class="f">From<input type="time" id="nfrom" value="${esc(c.night.from)}"></label>
           <label class="f">To<input type="time" id="nto" value="${esc(c.night.to)}"></label>
         </div>
       </div>
-`;
+`; }
+  function modeControls(){const c=store.cfg,m=c.mode;return `      <div class="card"><h3>Phone mode</h3>
+        ${['basic', 'full'].map((x, i) => `${i ? '<div class="sep"></div>' : ''}<button class="opt${x === m ? ' on' : ''}" data-a="mode" data-v="${x}" role="radio" aria-checked="${x === m}"><span class="rad"></span><span class="t"><b>${cap(x)}</b><span>${modeInfo(x)}</span></span></button>`).join('')}
+        <div class="sep"></div>
+        <div class="info">Apps selected for this mode:</div>
+        <div class="chips">${c.modes[m].slice(0,4).map(a => `<span class="chip">${esc((APPS[a] || [a])[0])}</span>`).join('')}${c.modes[m].length>4?`<span class="chip">+${c.modes[m].length-4} more</span>`:''}</div>
+        <button class="btn" data-a="tab" data-v="apps">Choose apps</button>
+        ${sendLine()}
+      </div>
+
+`;}
+  function home() {
+    const c=store.cfg,m=c.mode;
+    const count=KinChild.normalise(c.routines).filter(r=>r.on).length;
+    const scheduleSummary=[isKid()?count+' daily routine'+(count===1?'':'s')+' on':'',c.night.on?'Bedtime '+c.night.from+'–'+c.night.to:'Bedtime off'].filter(Boolean).join(' · ');
+    return `${header()}${KinChild.healthHtml(status,c)}${askCard()}
+      ${isKid()?KinChild.checkinsHtml(status?.ck||[],c.acks):''}
+      ${KinChild.section('routines',isKid()?'Routines & bedtime':'Night schedule',scheduleSummary,scheduleControls())}
+      ${isKid()?KinChild.section('summary','Activity','',KinChild.summaryHtml(status?.events||[])):''}`;
   }
   function sosLine() {
     const s = store.cfg.contacts.filter(x => x.s > 0).sort((a, b) => a.s - b.s);
@@ -591,26 +670,28 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
   function apps() {
     const c = store.cfg, m = c.mode;
     return `<h1>Apps</h1><p class="sub">${m === 'basic'
-      ? `${esc(c.name)}'s phone is in <b>Basic</b> mode: Photo Dial, Contacts, Messages and Dial. You can also switch on Camera and Photos. For other apps, switch to Full on the Phone tab.`
+      ? `${esc(c.name)}'s phone is in <b>Basic</b> mode: Photo Dial, Contacts, Messages and Dial. You can also switch on Camera and Photos. For other apps, switch to Full in Settings.`
       : `${esc(c.name)}'s phone is in <b>Full</b> mode. Choose which apps ${esc(c.name)} can open.`}</p>
       <div class="card">${ORDER.map((a, i) => {
         const [label, color, core] = APPS[a];
         const on = c.modes[m].includes(a);
-        const locked = core || (m === 'basic' && !BASIC_OK.includes(a));
+        const installed = !status?.catalog || status.catalog.includes(a);
+        const locked = core || !installed || (m === 'basic' && !BASIC_OK.includes(a)) || (!!KinChild.CATALOG[a] && !(status?.fv>=2));
         return `${i ? '<div class="sep"></div>' : ''}<div class="row"><div class="appic" style="background:${color}">${label[0]}</div>
-          <div class="t"><b>${label}</b><span>${core ? 'Always on' : locked ? 'Only in Full mode' : on ? 'Visible' : 'Hidden'}</span></div>
-          ${locked ? '<span class="lock">Locked</span>' : sw(on, 'app', a)}</div>`;
+          <div class="t"><b>${label}</b><span>${core ? 'Always on' : !installed ? 'Not installed on this phone' : KinChild.CATALOG[a]&&!(status?.fv>=2) ? 'Update KinPhone to enable' : locked ? 'Only in Full mode' : on ? 'Parent approved' : 'Not approved'}</span></div>
+          ${locked ? `<span class="lock">${core?'Always on':!installed?'Not installed':m==='basic'?'Full mode':'Update app'}</span>` : sw(on, 'app', a)}</div>`;
       }).join('')}</div>
       ${isKid() ? limitsCard() : ''}
-      <p class="sub" style="margin:0">Apps that are not installed on the phone are skipped.</p>
+      ${isKid()&&c.modes.full.includes('youtubekids')?'<div class="cf-banner"><b>YouTube Kids</b><span>Choose videos inside YouTube Kids → parent settings → Approved Content Only.</span></div>':''}
+      <p class="sub" style="margin:0">Only the supported apps listed here can be approved. Install an app on the child’s phone first; the next device check-in refreshes availability.</p>
       ${sendLine()}`;
   }
 
   function limitsCard() {
     const c = store.cfg, used = (status && status.use) || {};
-    const list = ORDER.filter(a => !APPS[a][2]);
+    const list = ORDER.filter(a => !APPS[a][2] && !["camera","photos"].includes(a) && c.modes.full.includes(a) && (!status?.catalog || status.catalog.includes(a)));
     return `<div class="card"><h3>Daily time limits</h3>
-      <div class="info">When the time is used up, the app greys out until tomorrow. Calls and messages are never limited.</div>
+      <div class="info">Limits for apps approved in Full mode. Calls and messages stay available. Limits saved for other apps are kept.</div>
       ${list.map((a, i) => {
         const lim = c.limits[a] || 0, u = used[a] || 0;
         return `${i ? '<div class="sep"></div>' : ''}<div class="row"><div class="appic" style="background:${APPS[a][1]}">${APPS[a][0][0]}</div>
@@ -633,6 +714,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
         ${L ? `<div class="loc"><div class="pin">${ic('pin')}</div><div class="t" style="flex:1"><b>${ago(at)}</b><span class="info">${WHY[L.why] || 'Shared'} · ${new Date(at).toLocaleString('en-IN', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}${L.acc ? ' · within ' + Math.round(L.acc) + ' m' : ''}</span></div><a class="lnk" href="${maps(L)}" target="_blank" rel="noopener">Open in Maps</a></div>
           ${old ? `<div class="info" style="color:var(--danger)"><b>Old position.</b> The phone couldn't measure a new one, so it sent the last one it knew, from ${ago(at)}.</div>` : ''}`
           : '<div class="info">No location yet. Tap Locate now.</div>'}
+        ${KinChild.mapHtml(L,mapDevices.has(store.id))}
         ${failed ? `<div class="info" style="color:var(--danger)"><b>Couldn't get a location.</b> ${E.why === 'perm' ? `KinPhone isn't allowed to use location on ${esc(c.name)}'s phone. Open the family settings there and tap Give KinPhone its permissions.` : `Location is switched off on ${esc(c.name)}'s phone, or it has no signal. Ask them to switch Location on.`}</div>` : ''}
         ${noAnswer ? `<div class="info" style="color:var(--danger)"><b>No answer from ${esc(c.name)}'s phone.</b> It may be switched off, out of battery or offline. Try again later.</div>` : ''}
         <button class="btn primary" data-a="locnow"${asking ? ' disabled' : ''}>${asking ? `<span class="spin"></span> Asking ${esc(c.name)}'s phone…` : 'Locate now'}</button>
@@ -649,6 +731,14 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
       </div>`;
   }
 
+  function care() {
+    if(editing)return editing.kind==='rem'?reminderForm():contactForm();
+    const c=store.cfg,active=c.rem.filter(r=>r.on).length,favourites=c.contacts.filter(p=>p.f).length;
+    return `<h1>Contacts & reminders</h1><p class="controller-intro">People they can reach and reminders for their day.</p>
+      ${KinChild.section('care-contacts','Contacts',c.contacts.length+' people · '+favourites+' home-screen favourites',contacts().replace('<h1>Contacts</h1>','').replace(sendLine(),''))}
+      ${KinChild.section('care-reminders','Reminders',active+' on · '+(c.rem.length-active)+' paused',reminders().replace('<h1>Reminders</h1>','').replace(sendLine(),''))}
+      ${sendLine()}`;
+  }
   function contacts() {
     const c = store.cfg;
     const favs = c.contacts.filter(x => x.f).length;
@@ -656,7 +746,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
     return `<h1>Contacts</h1><p class="sub">Switch on up to 4 people to show as big call buttons on the home screen (${favs} of 4). SOS people get an SMS with location.</p>
       <div class="card">${c.contacts.length ? c.contacts.map((p, i) => `${i ? '<div class="sep"></div>' : ''}<div class="row">
           ${faceHtml(p, 40, ['#B4532A', '#7B3FA0', '#1565C0', '#C2185B', '#00796B', '#5D4037'][i % 6])}
-          <div class="t" data-a="edit" data-v="${i}"><b>${esc(p.n)}${p.s ? `<span class="badge">SOS ${p.s}</span>` : ''}</b><span>${p.r ? esc(p.r) + ' · ' : ''}${esc(p.p)}</span></div>
+          <div class="t" data-a="edit" data-v="${i}"><b>${esc(p.n)}${p.s ? `<span class="badge">SOS ${esc(p.s)}</span>` : ''}</b><span>${p.r ? esc(p.r) + ' · ' : ''}${esc(p.p)}</span></div>
           ${sw(!!p.f, 'fav', i)}</div>`).join('')
         : `<div class="info">No contacts yet. Add the people ${esc(c.name)} calls most.</div>`}</div>
       <button class="btn primary" data-a="add">Add contact</button>
@@ -702,12 +792,12 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
   }
   async function fetchBook(d, since) {
     try {
-      const r = await fetch(NTFY + d.pair.topic + 'b/json?poll=1&since=' + Math.floor(since / 1000));
+      const r = await relayFetch(NTFY + d.pair.topic + 'b/json?poll=1&since=' + Math.floor(since / 1000));
       const lines = (await r.text()).split('\n').filter(Boolean).reverse();
       for (const line of lines) {
         const o = JSON.parse(line); if (o.event !== 'message') continue;
         let body = o.message;
-        if (o.attachment && o.attachment.url) { try { body = await (await fetch(o.attachment.url)).text(); } catch (e) { continue; } }
+        if (o.attachment && o.attachment.url) { if(!okAttach(o.attachment.url))continue; try { body = await (await relayFetch(o.attachment.url)).text(); } catch (e) { continue; } }
         const p = await decrypt(body, d); if (!p) continue;
         const j = JSON.parse(p); if (j.t >= since - 5000 && Array.isArray(j.list)) return j.list;
       }
@@ -758,9 +848,9 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
     const log = (status && status.rl || []).slice(0, 8);
     return `<h1>Reminders</h1><p class="sub">${esc(c.name)}'s phone rings, shows the message in big text and reads it aloud. ${esc(c.name)} taps Done or Remind me in 10 min.</p>
       <div class="card">${list.length ? list.map((r, i) => `${i ? '<div class="sep"></div>' : ''}<div class="row">
-          <div class="rtime" data-a="redit" data-v="${r.i}">${t12(r.at)}</div>
-          <div class="t" data-a="redit" data-v="${r.i}"><b>${esc(r.t)}</b><span>${repeatText(r)}${r.on ? '' : ' · Paused'}</span>${todayState(r)}</div>
-          ${sw(r.on, 'ron', r.i)}</div>`).join('')
+          <div class="rtime" data-a="redit" data-v="${esc(r.i)}">${t12(r.at)}</div>
+          <div class="t" data-a="redit" data-v="${esc(r.i)}"><b>${esc(r.t)}</b><span>${repeatText(r)}${r.on ? '' : ' · Paused'}</span>${todayState(r)}</div>
+          ${sw(r.on, 'ron', esc(r.i))}</div>`).join('')
         : `<div class="info">No reminders yet. Add ${isKid() ? 'homework, tuition, drinking water' : 'medicines, meals, a walk'}, or anything else.</div>`}</div>
       <button class="btn primary" data-a="radd">Add reminder</button>
       ${log.length ? `<div class="card"><h3>Recent</h3>${log.map((e, i) => `${i ? '<div class="sep"></div>' : ''}<div class="row"><div class="t"><b>${esc(e.t)}</b><span>${new Date(e.at).toLocaleString('en-IN', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</span></div><span class="rstate ${e.s}">${e.s === 'done' ? '✓ Done' : e.s === 'missed' ? 'Missed' : 'Snoozed'}</span></div>`).join('')}</div>` : ''}
@@ -791,10 +881,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
   }
   const todayIso = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
 
-  function settings() {
-    const c = store.cfg;
-    return `<h1>Settings</h1>
-      <div class="card"><h3>Names</h3>
+  function familyControls() { const c=store.cfg;return `${c.profile==='child'?'<div class="card"><h3>Optional child app controls</h3><p>On the child phone, open family settings and review Child app controls. A parent or guardian must agree before enabling Android Accessibility. This page cannot grant permission. Without it, app restrictions and usage totals may be incomplete.</p></div>':''}      <div class="card"><h3>Names</h3>
         <label class="f">Their name<input id="sname" value="${esc(c.name)}"></label>
         <label class="f">Your name (shown on their phone)<input id="sguard" value="${esc(c.guardian)}"></label>
       </div>
@@ -803,48 +890,79 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
         ${weakPin(c.pin) ? `<div class="info" style="color:var(--danger)"><b>Easy to guess.</b> Until you change it, Normal phone and Remove lockdown stay off on the phone.</div>` : ''}
         <label class="f">PIN (4 to 8 digits)<span class="pinrow"><input id="spin" type="${pinShown ? 'text' : 'password'}" value="${esc(c.pin)}" inputmode="numeric" maxlength="8" autocomplete="new-password"><button type="button" class="showpin" data-a="showpin" data-v="spin" aria-pressed="${pinShown}">${pinShown ? 'Hide' : 'Show'}</button></span></label>
       </div>
-      <div class="card"><h3>SOS${isKid() ? ' and location' : ''} alerts on this iPhone</h3>
+`; }
+  function alertControls() { const c=store.cfg;return `      <div class="card"><h3>Notification setup</h3>
         <ol>
-          <li>Install the free <b>ntfy</b> app from the App Store.</li>
+          <li>Install the free <b>ntfy</b> app on your parent phone (App Store or Google Play).</li>
           <li>Tap +, keep server ntfy.sh, and subscribe to this topic:</li>
         </ol>
-        <div class="code" id="sostopic">${store.pair ? esc(store.pair.topic + 'a') : ''}</div>
+        <div class="code" id="sostopic">${store.pair ? esc(alertTopic()) : ''}</div>
         <button class="btn" data-a="copysos">Copy topic</button>
-        <div class="info">You will get a loud alert with the map location when SOS is pressed. Keep this topic private.</div>
+        <div class="info">SOS alerts contain no map coordinates. Location is in the encrypted parent page and SMS. Keep this topic private.</div>
       </div>
-      <div class="card"><h3>Normal phone</h3>
+${KinChild.alertTestHtml(status?.alertTest||{},!!status?.alertTest?.id&&store.alertConfirmedId===status.alertTest.id,store.cfg.req?.type==='alert-test'?store.cfg.req.id:'')}`; }
+  function normalControls() { const c=store.cfg;return `      <div class="card"><h3>Normal phone</h3>
         ${status && status.np
-          ? `<div class="info"><b>${esc(c.name)}'s phone is a normal phone now.</b> KinPhone is off: no lock, time limits, reminders or call blocking. To turn it back on, open the <b>KinPhone app</b> on ${esc(c.name)}'s phone.</div>`
-          : `<div class="info">KinPhone closes on ${esc(c.name)}'s phone and its own home screen comes back by itself. Contacts and settings are kept. To turn KinPhone on again, just open the KinPhone app on the phone.</div>
+          ? `<div class="info"><b>${esc(c.name)}'s phone is a normal phone now.</b> KinPhone is off: the top settings panel and back/home bar are available, with no KinPhone time limits, reminders or call blocking. To turn it back on, open the <b>KinPhone app</b> on ${esc(c.name)}'s phone.</div>`
+          : `<div class="info">Switch to the phone's own home screen and pause KinPhone controls. Contacts and settings are kept. Android system controls remain available in standard setup; extra restrictions require a separately managed device.</div>
         <button class="btn" data-a="normal">${c.req && c.req.type === 'normal' && Date.now() - (c.req.ts || 0) < 120000 ? 'Sent. Waiting for the phone' : 'Switch to a normal phone'}</button>`}
       </div>
-      <div class="card"><h3>Sync</h3>
+`; }
+  function syncControls() { const c=store.cfg;return `      <div class="card"><h3>Sync</h3>
         <button class="btn" data-a="resend">Send all settings again</button>
         <button class="btn danger" data-a="unpair">Remove ${esc(c.name)}'s phone from this page</button>
-      </div>`;
+      </div>`; }
+  function settings() {
+    const c=store.cfg;
+    return `<h1>Settings</h1><p class="controller-intro">Phone mode, safety and family setup.</p>${modeControls()}
+      ${KinChild.section('safety','Calls, messages & SOS','Unknown callers, message links and the SOS button',safetyControls())}
+      ${KinChild.section('appearance','Display & notifications','Text size: '+KinChild.textSize(c.set),appearanceControls())}
+      ${KinChild.section('family','Names & family PIN','Who uses this phone and who can change it',familyControls())}
+      ${KinChild.section('alerts','Parent notifications','Set up alerts and test delivery',alertControls())}
+      ${normalControls()}
+      ${KinChild.section('sync','Connection & recovery','Resend settings or remove this pairing',syncControls())}`;
   }
 
+  /** A two-tap button waiting for its confirming tap. Kept outside the DOM so the status refresh (every few seconds) doesn't reset it. */
+  let armed = null;
+  function arm(b, text, danger) {
+    b.dataset.sure = '1'; b.textContent = text; if (danger) b.classList.add('danger');
+    armed = { a: b.dataset.a, text, danger, until: Date.now() + 15000 };
+  }
+  function rearm(app) {
+    if (!armed) return;
+    if (Date.now() > armed.until) { armed = null; return; }
+    const b = app.querySelector('[data-a="' + armed.a + '"]');
+    if (b) { b.dataset.sure = '1'; b.textContent = armed.text; if (armed.danger) b.classList.add('danger'); }
+  }
   function render() {
     const app = document.getElementById('app');
     const tabs = document.getElementById('tabs');
+    KinChild.rememberSections(app,store.id);
     const active = document.activeElement && document.activeElement.id;
     if (active && ['bq', 'cn', 'cr', 'cp', 'sname', 'sguard', 'spin', 'newpin', 'rt', 'rtime', 'rdate', 'newname', 'newguard', 'ck0', 'ck1', 'ck2', 'locadd'].includes(active)) return; // don't wipe typing
     const sh = () => app.querySelectorAll('.card > h3:first-child').forEach(h => { h.classList.add('sh'); h.parentElement.before(h); });
     if (!book.devices.length || adding) { app.innerHTML = unpaired(); sh(); tabs.hidden = true; return; }
     if (!store.cfg) { if (!restore.has(store.id)) setTimeout(() => tryRestore(store), 0); app.innerHTML = setup(); sh(); tabs.hidden = true; return; }
+    if (tab === 'contacts' || tab === 'rem')tab='care';
     if (tab === 'loc' && !isKid()) tab = 'home';
-    app.innerHTML = tab === 'home' ? home() : tab === 'apps' ? apps() : tab === 'loc' ? locate() : tab === 'contacts' ? contacts() : tab === 'rem' ? reminders() : settings();
+    app.innerHTML = tab === 'home' ? home() : tab === 'apps' ? apps() : tab === 'loc' ? locate() : tab === 'care' ? care() : settings();
     sh();
+    KinChild.restoreSections(app,store.id);
+    rearm(app);
+    app.querySelectorAll('button[role="switch"]').forEach(button=>{const label=button.closest('.row')?.querySelector('.t b')?.textContent;if(label)button.setAttribute('aria-label',label);});
     tabs.hidden = false;
-    tabs.innerHTML = [['home', 'gauge', 'Phone'], ['apps', 'apps', 'Apps'], ...(isKid() ? [['loc', 'pin', 'Location']] : []), ['contacts', 'user', 'Contacts'], ['rem', 'bell', 'Reminders'], ['settings', 'gear', 'Settings']]
-      .map(([k, i, l]) => `<button class="${tab === k ? 'on' : ''}" data-a="tab" data-v="${k}">${ic(i)}${l}</button>`).join('');
+    tabs.innerHTML = [['home', 'gauge', 'Phone'], ['apps', 'apps', 'Apps'], ...(isKid() ? [['loc', 'pin', 'Location']] : []), ['care', 'user', 'Care'], ['settings', 'gear', 'Settings']]
+      .map(([k, i, l]) => `<button class="${tab === k ? 'on' : ''}" ${tab===k?'aria-current="page"':''} data-a="tab" data-v="${k}">${ic(i)}${l}</button>`).join('');
   }
 
   document.addEventListener('click', e => {
-    if (phMenu && !e.target.closest('.phmenu, [data-a="phmenu"]')) { phMenu = false; render(); return; }
+    if (phMenu && !e.target.closest('.phmenu, [data-a="phmenu"], [data-a="addphone"]')) { phMenu = false; render(); return; }
+    if(e.target.closest('[data-map-show]')){mapDevices.add(store.id);render();return;}
     const b = e.target.closest('[data-a]'); if (!b) return;
     const a = b.dataset.a, v = b.dataset.v;
     const c = store.cfg;
+    if (b.dataset.sure && armed && armed.a === a) armed = null; // confirming tap: this press acts
     switch (a) {
       case 'tab': tab = v; editing = null; appsMode = null; render(); window.scrollTo(0, 0); if (v === 'loc' || v === 'apps') pollStatus(); break;
       case 'phmenu': phMenu = !phMenu; render(); break;
@@ -853,7 +971,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
       case 'canceladd': adding = false; render(); break;
       case 'pick': setupPick = v; setupTouched = true; { const n = val('newname'), g = val('newguard'); render(); document.getElementById('newname').value = n; document.getElementById('newguard').value = g; } break;
       case 'restore': restore.delete(store.id); tryRestore(store); break;
-      case 'fresh': if (!b.dataset.sure) { b.dataset.sure = '1'; b.textContent = 'Tap again: erase their contacts, reminders and PIN'; break; }
+      case 'fresh': if (!b.dataset.sure) { arm(b, 'Tap again: erase their contacts, reminders and PIN'); break; }
         status = Object.assign({}, status, { cts: 0 }); statuses[store.id] = status; render(); break;
       case 'setup': {
         const n = val('newname'), g = val('newguard');
@@ -877,7 +995,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
         change(c => { c.grants = [...(c.grants || []).slice(-9), { id: q.id, app: q.app, m: q.m, ok, t: Date.now() }]; });
         toast(ok ? `Given. ${c.name}'s phone gets ${q.m} more minutes within 30 seconds.` : `Sent "not now" to ${c.name}'s phone.`); break; }
       case 'normal': if (b.dataset.sure) { change(c => c.req = { id: 'n' + Date.now().toString(36), type: 'normal', ts: Date.now() }); toast(c.name + "'s phone switches within 30 seconds."); }
-        else { b.dataset.sure = '1'; b.textContent = 'Tap again to switch ' + c.name + "'s phone to normal"; b.classList.add('danger'); } break;
+        else arm(b, 'Tap again to switch ' + c.name + "'s phone to normal", true); break;
       case 'locnow': change(c => c.req = { id: 'q' + Date.now().toString(36), type: 'loc', ts: Date.now() }); break;
       case 'locdel': change(c => c.loc.times.splice(+v, 1)); break;
       case 'locadd': {
@@ -889,9 +1007,10 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
         change(c => { c.loc.times.push(t); c.loc.times.sort(); });
         break;
       }
+      case 'textsize': if(['normal','big','large'].includes(v))change(c=>{c.set.textSize=v;c.set.xl=v!=='normal';}); break;
       case 'mode': if (v !== c.mode) change(c => c.mode = v); break;
       case 'wa': change(c => toggleApp(c, v, 'whatsapp')); break;
-      case 'set': change(c => c.set[v] = (v === 'lock' || v === 'popups') ? c.set[v] === false : !c.set[v]); break;
+      case 'set': if (v === 'lock') break; change(c => c.set[v] = v === 'popups' ? c.set[v] === false : !c.set[v]); break;
       case 'night': change(c => c.night.on = !c.night.on); break;
       case 'appsmode': appsMode = v; render(); break;
       case 'app': change(c => toggleApp(c, c.mode, v)); break;
@@ -949,7 +1068,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
         break;
       }
       case 'rdel': { const i = editing.i; editing = null; change(c => c.rem.splice(i, 1)); break; }
-      case 'copysos': copy(store.pair.topic + 'a'); break;
+      case 'copysos': copy(alertTopic()); break;
       case 'resend': store.cfg.ts = Date.now(); save(); publish(); Object.keys(store.photos || {}).forEach(k => sendPhoto(store, k, store.photos[k])); toast('Sent'); break;
       case 'rmph': editing.photo = ''; render(); break;
       case 'unpair': if (b.dataset.sure) {
@@ -957,7 +1076,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
           book.devices = book.devices.filter(d => d !== store);
           if (book.devices.length) use(book.devices[0]); else { store = { id: null, pair: null, cfg: null }; book.cur = null; status = null; save(); }
           tab = 'home'; render();
-        } else { b.dataset.sure = '1'; b.textContent = 'Tap again to remove'; } break;
+        } else arm(b, 'Tap again to remove'); break;
     }
   });
   /* ----- contact photos: shrunk to 96 px, kept on this page, sent to the phone on <topic>p ----- */
@@ -984,7 +1103,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
   }
   async function sendPhoto(d, key, data) {
     if (!d.pair) return;
-    try { await fetch(NTFY + d.pair.topic + 'p', { method: 'POST', body: await encrypt(JSON.stringify({ k: key, d: data || '', t: Date.now() }), d) }); } catch (e) {}
+    try { await relayFetch(NTFY + d.pair.topic + 'p', { method: 'POST', body: await encrypt(JSON.stringify({ k: key, d: data || '', t: Date.now() }), d) }); } catch (e) { toast('Photo not sent. Keep the photo saved here and use Send again when connected.'); }
   }
   function setPhoto(num, data) {
     const k = pkey(num); if (k.length < 6) return;
@@ -1010,6 +1129,24 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
       if (weakPin(p)) { toast('That PIN is easy to guess. Try another.'); e.target.value = c.pin; return; }
       change(c => c.pin = p); toast('PIN changed');
     }
+  });
+  document.addEventListener('click',e=>{
+    const button=e.target.closest('[data-cf-action]');if(!button||!store.cfg)return;
+    const action=button.dataset.cfAction;
+    if(action==='alert-test'){
+      if(!(status?.fv>=2)){toast('Update KinPhone on the phone to test alerts.');return;}
+      change(c=>c.req={id:'test'+Date.now().toString(36),type:'alert-test',ts:Date.now()});
+      toast('Test requested. Wait for the phone to respond.');
+    }else if(action==='alert-confirm'&&status?.alertTest?.sent){store.alertConfirmedId=status.alertTest.id;save();render();}
+    else if(action==='checkin-ack'){
+      const id=button.dataset.id;if(!(status?.ck||[]).some(x=>x.id===id))return;
+      change(c=>c.acks=[...new Set([...(c.acks||[]),id])].slice(-50));
+    }
+  });
+  document.addEventListener('change',e=>{
+    const f=e.target;if(f.dataset.cf!=='routine'||!store.cfg)return;
+    try { const rules=KinChild.editRoutine(store.cfg.routines,f.dataset.rule,f.dataset.field,f.value,f.checked);change(c=>c.routines=rules); }
+    catch(error){toast(error.message);render();}
   });
   document.addEventListener('input', e => {
     if (e.target.id !== 'bq') return;
