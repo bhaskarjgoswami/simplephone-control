@@ -94,7 +94,7 @@
     return `<section class="cf-card"><div class="cf-heading"><h3>Check-ins</h3><p>Tap Seen to let your child know you received it.</p></div>${entries.length?entries.slice(-10).reverse().map(e=>`<div class="cf-checkin"><div><b>${escape(e.label||'Check-in')}</b><small>${escape(new Date(e.t).toLocaleString([], {weekday:'short',hour:'numeric',minute:'2-digit'}))} · ${acks.includes(e.id)?'You acknowledged this':'Received by the parent page'}</small></div>${e.id&&!acks.includes(e.id)?`<button type="button" data-cf-action="checkin-ack" data-id="${escape(e.id)}">Seen</button>`:''}</div>`).join(''):'<div class="cf-heading"><p>Their check-ins will appear here.</p></div>'}</section>`;
   }
 
-  const EVENT_NAMES={checkin:'Check-in created',request:'Extra time requested',approved:'Extra time approved',denied:'Extra time declined',routine:'Routine applied',settings:'Phone settings updated',ack:'Check-in acknowledged'};
+  const EVENT_NAMES={checkin:'Check-in created',request:'Extra time requested',approved:'Extra time approved',denied:'Extra time declined',routine:'Routine applied',settings:'Phone settings updated',ack:'Check-in acknowledged',mode:'Mode changed',night:'Night schedule',battery:'Battery low',charged:'Fully charged',normal:'Switched to a normal phone',kinon:'KinPhone turned on again',pin:'Family PIN used',sos:'SOS pressed'};
   function events(input,now=Date.now()){
     const seen=new Set();return (Array.isArray(input)?input:[]).filter(e=>{
       if(!e||typeof e.id!=='string'||seen.has(e.id)||!EVENT_NAMES[e.type]||!Number.isFinite(e.at)||e.at<now-7*86400000||e.at>now+60000)return false;
@@ -104,6 +104,28 @@
   function summaryHtml(input,now=Date.now()){
     const list=events(input,now),count=t=>list.filter(e=>e.type===t).length;
     return `<section class="cf-card"><div class="cf-heading"><span class="cf-eyebrow">A quick family catch-up</span><h3>The last 7 days</h3><p>${list.length?'Only events recorded by this phone are included. Earlier days may have no data.':'No recorded history yet. New check-ins, requests and rule changes will appear here.'}</p></div><div class="cf-stats">${[['checkin','Check-ins created'],['request','Time requests'],['approved','Requests approved'],['routine','Routine changes']].map(([type,label])=>`<div><b>${count(type)}</b><span>${label}</span></div>`).join('')}</div><details class="cf-history"><summary>Recent family activity</summary>${list.slice(-12).reverse().map(e=>`<div class="cf-event"><b>${EVENT_NAMES[e.type]}</b><span>${escape(e.detail||'')}</span><time>${escape(new Date(e.at).toLocaleString([], {weekday:'short',hour:'numeric',minute:'2-digit'}))}</time></div>`).join('')||'<p class="cf-note">No events recorded yet.</p>'}<p class="cf-note">No message contents, browsing history or location routes are collected for this summary.</p></details></section>`;
+  }
+
+  /** Senior Activity card (same look as the prototype): icon, what happened, when. Last 7 days, newest first; no message text or locations. */
+  const ACT_ICON={mode:'<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>',
+    battery:'<rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 11v2"/>',charged:'<rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 11v2"/><path d="M11 9l-2 3h4l-2 3"/>',
+    night:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',sos:'<path d="M12 3l10 18H2z"/><path d="M12 10v4M12 18h.01"/>',
+    pin:'<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3"/>',normal:'<rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/>',kinon:'<rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/>'};
+  function seniorActivityHtml(input,now=Date.now()){
+    const all=events(input,now).filter(e=>e.type!=='settings');
+    const when=at=>{const d=new Date(at),t=d.toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}),day=new Date(now);day.setHours(0,0,0,0);return at>=day.getTime()?'Today, '+t:at>=day.getTime()-86400000?'Yesterday, '+t:d.toLocaleDateString([], {weekday:'short'})+', '+t;};
+    const rows=[];
+    all.forEach((e,i)=>{
+      if(e.type==='charged'&&rows.length&&rows[rows.length-1].type==='battery'&&!rows[rows.length-1].done){rows[rows.length-1].sub+='. Charged by '+new Date(e.at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});rows[rows.length-1].done=true;return;}
+      let title=e.detail||EVENT_NAMES[e.type],sub=when(e.at);
+      const m=e.type==='mode'&&/^Changed to (\w+) by (.+)$/.exec(e.detail||'');
+      if(m){title='Mode changed to '+m[1];sub='By '+m[2]+', '+sub;}
+      if(e.type==='charged')title='Fully charged';
+      rows.push({type:e.type,title,sub});
+    });
+    const list=rows.slice(-15).reverse();
+    return list.length?'<div class="cf-act">'+list.map(r=>`<div class="cf-al"><div class="cf-al-ic${r.type==='sos'?' sos':''}"><svg viewBox="0 0 24 24">${ACT_ICON[r.type]||ACT_ICON.night}</svg></div><div><b>${escape(r.title)}</b><span>${escape(r.sub)}</span></div></div>`).join('')+'</div>'
+      :'<p class="cf-note">Nothing yet. Mode changes, night lock, low battery, SOS and family PIN use will show here.</p>';
   }
 
   // Preserve expanded groups through polling and saves without opening every section.
@@ -130,6 +152,6 @@
   function textScale(set={}){return {normal:16/22,big:1.14,large:1.28}[textSize(set)];}
   function textSizePicker(set={}){const selected=textSize(set);return `<div class="cf-text-size" role="radiogroup" aria-label="Text size" data-text-size>${['normal','big','large'].map((id,i)=>`<button type="button" role="radio" aria-checked="${selected===id}" tabindex="${selected===id?'0':'-1'}" data-a="textsize" data-v="${id}" style="font-size:${16+i*2}px">${id[0].toUpperCase()+id.slice(1)}</button>`).join('')}</div><p class="cf-note">Applies to KinPhone text on the phone.</p>`;}
   if(typeof document!=='undefined')document.addEventListener('keydown',event=>{const item=event.target.closest?.('[data-text-size] [role="radio"]');if(!item||!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key))return;event.preventDefault();const items=[...item.parentElement.querySelectorAll('[role="radio"]')],index=items.indexOf(item),next=event.key==='Home'?0:event.key==='End'?items.length-1:(index+(['ArrowRight','ArrowDown'].includes(event.key)?1:-1)+items.length)%items.length;const value=items[next].dataset.v;items[next].click();document.querySelector(`[data-text-size] [data-v="${value}"]`)?.focus();});
-  const api={textSize,textScale,textSizePicker,mapUrl,mapHtml,section,rememberSections,restoreSections,events,summaryHtml,alertTestHtml,checkinsHtml,health,healthHtml,nextChange,rulesHtml,escape,routineEditor,editRoutine,CORE,CATALOG,KNOWN,min,defaults,names,normalise,active,effective};
+  const api={seniorActivityHtml,textSize,textScale,textSizePicker,mapUrl,mapHtml,section,rememberSections,restoreSections,events,summaryHtml,alertTestHtml,checkinsHtml,health,healthHtml,nextChange,rulesHtml,escape,routineEditor,editRoutine,CORE,CATALOG,KNOWN,min,defaults,names,normalise,active,effective};
   root.KinChild=api;if(typeof module!=='undefined'&&module.exports)module.exports=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

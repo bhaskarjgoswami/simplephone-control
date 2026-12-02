@@ -660,7 +660,7 @@ a.lnk { color: var(--accent); font-weight: 400; text-decoration: none; font-size
     return `${header()}${KinChild.healthHtml(status,c)}${askCard()}
       ${isKid()?KinChild.checkinsHtml(status?.ck||[],c.acks):''}
       ${KinChild.section('routines',isKid()?'Routines & bedtime':'Night schedule',scheduleSummary,scheduleControls())}
-      ${isKid()?KinChild.section('summary','Activity','',KinChild.summaryHtml(status?.events||[])):''}`;
+      ${isKid()?KinChild.section('summary','Activity','',KinChild.summaryHtml(status?.events||[])):KinChild.section('activity','Activity','Last 7 days',KinChild.seniorActivityHtml(status?.events||[]))}`;
   }
   function sosLine() {
     const s = store.cfg.contacts.filter(x => x.s > 0).sort((a, b) => a.s - b.s);
